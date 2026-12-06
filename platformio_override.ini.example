@@ -1,0 +1,12 @@
+; Copy this file to platformio_override.ini for local IP / OTA / version overrides.
+; platformio_override.ini is gitignored and MUST NEVER be committed to Git.
+
+; Optional: bump firmware version when building/uploading an OTA update (e.g. v4 -> v5)
+; [common]
+; firmware_version = T14-OTA-PWM-v5
+
+[env:esp32s3_ota]
+upload_port = 192.168.1.100
+upload_flags =
+    --port=3232
+    --auth=YOUR_LOCAL_OTA_PASSWORD

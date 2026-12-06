@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Room | Local IoT Gateway</title>
+<style>
+:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#e9effb;background:#0b1220}
+*{box-sizing:border-box}body{margin:0}main{max-width:1040px;margin:auto;padding:24px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:27px;margin:0 0 4px}.sub{color:#94a3b8;margin:0 0 28px}
+.badges{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.badge{border:1px solid #334155;border-radius:999px;padding:6px 11px;font-size:13px;background:#162338}
+.badge.ok{color:#86efac;border-color:#166534}.badge.bad{color:#fca5a5;border-color:#991b1b}
+.lang-btn{border:1px solid #475569;border-radius:999px;padding:6px 11px;margin:0;font-size:12px;font-weight:600;background:#1e293b;color:#e2e8f0;cursor:pointer}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.card{background:#172438;border:1px solid #273b55;padding:20px;border-radius:16px;margin-bottom:15px}
+.label{font-size:13px;color:#94a3b8}.value{font-size:30px;font-weight:750;margin-top:9px}.muted{color:#93a6bd}
+.columns{display:grid;grid-template-columns:1fr 1fr;gap:14px}.state{font-size:24px;font-weight:700;margin:10px 0}
+button{border:0;padding:11px 17px;margin:4px 5px 4px 0;border-radius:9px;background:#2563eb;color:white;font-size:15px;cursor:pointer}
+button.manual{background:#4f6079}button.on{background:#168049}button.off{background:#ba3535}button:disabled{opacity:.4;cursor:not-allowed}
+.speed-panel{margin-top:18px}.speed-panel label{display:flex;justify-content:space-between;gap:10px}.speed-panel input{width:100%;margin-top:12px;accent-color:#38bdf8}
+pre{font-size:12px;white-space:pre-wrap;max-height:180px;overflow:auto;color:#b9d2fa}
+.log{border-bottom:1px solid #304056;padding:7px 0;font-size:13px}.err{color:#fca5a5}
+@media(max-width:780px){.grid{grid-template-columns:1fr 1fr}.columns{grid-template-columns:1fr}}
+@media(max-width:400px){.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body><main>
+  <header><div><h1 id="title">Smart Room Gateway</h1><p id="sub" class="sub">T08 · Local IoT Gateway &nbsp;|&nbsp; T10 · Gateway Monitoring UI</p></div>
+  <div class="badges"><span id="deviceBadge" class="badge">YoloUNO: ...</span><span id="mqttBadge" class="badge">CoreIOT: ...</span><button id="langBtn" class="lang-btn" type="button" onclick="toggleLang()">VI</button></div></header>
+  <section class="grid">
+    <div class="card"><div id="lblTemp" class="label">Temperature</div><div id="temp" class="value">-- °C</div></div>
+    <div class="card"><div id="lblHum" class="label">Humidity</div><div id="hum" class="value">-- %</div></div>
+    <div class="card"><div id="lblPredT" class="label">AI · +5min temperature</div><div id="predT" class="value">-- °C</div></div>
+    <div class="card"><div id="lblPredH" class="label">AI · +5min humidity</div><div id="predH" class="value">-- %</div></div>
+  </section>
+  <section class="columns">
+    <div class="card"><div id="lblFanCtrl" class="label">Fan Control</div><div id="fan" class="state">--</div><p><span id="lblMode">Mode</span>: <strong id="mode">--</strong></p>
+      <button onclick="sendMode('auto')">AUTO</button><button class="manual" onclick="sendMode('manual')">MANUAL</button>
+      <div><button id="fanOn" class="on" onclick="sendFan(true)">Fan ON</button><button id="fanOff" class="off" onclick="sendFan(false)">Fan OFF</button></div>
+      <div class="speed-panel"><label for="speedSlider"><span id="lblPwm">PWM Fan Speed (MANUAL)</span><strong id="speedText">-- %</strong></label>
+        <input id="speedSlider" type="range" min="0" max="100" step="10" value="0" disabled
+          oninput="el('speedText').textContent=this.value+' %'" onchange="sendSpeed(this.value)">
+        <p id="lblAutoHint" class="muted" style="font-size:12px">AUTO adjusts by temperature; nonzero PWM below 40% is raised to 40% to avoid motor stall.</p></div>
+      <p class="muted" id="feedback">Loading...</p>
+    </div>
+    <div class="card"><div id="lblDiag" class="label">Gateway Diagnostics</div><p>YoloUNO: <code id="url">--</code></p>
+      <p><span id="lblFirmware">Firmware</span>: <strong id="version">--</strong></p><p><span id="lblSample">Last sample (UTC)</span>: <span id="sample">--</span></p>
+      <p><span id="lblPublish">Last cloud publish (UTC)</span>: <span id="publish">--</span></p><p id="error" class="err"></p>
+    </div>
+  </section>
+  <div class="card"><div id="lblEvents" class="label">Gateway Events</div><div id="events" class="muted">Waiting...</div></div>
+</main><script>
+const el=id=>document.getElementById(id);let busy=false,lastSnapshot=null;
+const I18N={
+  en:{btn:'VI',title:'Smart Room Gateway',sub:'T08 · Local IoT Gateway | T10 · Gateway Monitoring UI',
+      temp:'Temperature',hum:'Humidity',predT:'AI · +5min temperature',predH:'AI · +5min humidity',
+      fanCtrl:'Fan Control',mode:'Mode',fanOn:'Fan ON',fanOff:'Fan OFF',pwm:'PWM Fan Speed (MANUAL)',
+      autoHint:'AUTO adjusts by temperature; nonzero PWM below 40% is raised to 40% to avoid motor stall.',
+      diag:'Gateway Diagnostics',fw:'Firmware',sample:'Last sample (UTC)',publish:'Last cloud publish (UTC)',
+      events:'Gateway Events',loading:'Loading...',sending:'Sending command...',sent:'Command sent successfully',
+      loadFail:'Load failed: ',errPrefix:'Error: ',waiting:'Waiting...'},
+  vi:{btn:'EN',title:'Smart Room Gateway',sub:'T08 · Local IoT Gateway | T10 · Giao diện giám sát Gateway',
+      temp:'Nhiệt độ',hum:'Độ ẩm',predT:'AI · Dự báo +5 phút nhiệt độ',predH:'AI · Dự báo +5 phút độ ẩm',
+      fanCtrl:'Điều khiển quạt',mode:'Chế độ',fanOn:'Bật quạt',fanOff:'Tắt quạt',pwm:'Tốc độ quạt PWM (MANUAL)',
+      autoHint:'AUTO tự điều chỉnh theo nhiệt độ; PWM khác 0 dưới 40% được nâng lên 40% để tránh kẹt motor.',
+      diag:'Chẩn đoán Gateway',fw:'Firmware',sample:'Mẫu gần nhất (UTC)',publish:'Gửi cloud gần nhất (UTC)',
+      events:'Nhật ký Gateway',loading:'Đang tải...',sending:'Đang gửi lệnh...',sent:'Đã gửi lệnh thành công',
+      loadFail:'Lỗi tải dữ liệu: ',errPrefix:'Lỗi: ',waiting:'Đang chờ...'}
+};
+let lang=(localStorage.getItem('smartroom_lang')==='vi')?'vi':'en';
+function applyLang(){
+  const t=I18N[lang];
+  document.documentElement.lang=lang;
+  el('langBtn').textContent=t.btn;el('title').textContent=t.title;el('sub').textContent=t.sub;
+  el('lblTemp').textContent=t.temp;el('lblHum').textContent=t.hum;el('lblPredT').textContent=t.predT;el('lblPredH').textContent=t.predH;
+  el('lblFanCtrl').textContent=t.fanCtrl;el('lblMode').textContent=t.mode;el('fanOn').textContent=t.fanOn;el('fanOff').textContent=t.fanOff;
+  el('lblPwm').textContent=t.pwm;el('lblAutoHint').textContent=t.autoHint;el('lblDiag').textContent=t.diag;
+  el('lblFirmware').textContent=t.fw;el('lblSample').textContent=t.sample;el('lblPublish').textContent=t.publish;
+  el('lblEvents').textContent=t.events;
+  if(!lastSnapshot){el('feedback').textContent=t.loading;el('events').textContent=t.waiting;}
+}
+function toggleLang(){lang=lang==='en'?'vi':'en';localStorage.setItem('smartroom_lang',lang);applyLang();if(lastSnapshot)render(lastSnapshot);}
+const fmt=(v,u,d=1)=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(d)+' '+u:'-- '+u;
+function render(s){
+  const d=s.device||{};
+  el('temp').textContent=fmt(d.temperature,'°C');el('hum').textContent=fmt(d.humidity,'%');
+  el('predT').textContent=fmt(d.pred_temperature_5m,'°C');el('predH').textContent=fmt(d.pred_humidity_5m,'%');
+  el('fan').textContent=d.fan===true?'ON':d.fan===false?'OFF':'--';el('mode').textContent=(d.mode||'--').toUpperCase();
+  const enabled=s.device_online&&d.mode==='manual';el('fanOn').disabled=!enabled;el('fanOff').disabled=!enabled;
+  const speed=el('speedSlider');speed.disabled=!enabled;speed.value=Number.isInteger(d.fan_speed)?d.fan_speed:0;
+  el('speedText').textContent=Number.isInteger(d.fan_speed)?d.fan_speed+' %':'-- %';
+  const db=el('deviceBadge');db.className='badge '+(s.device_online?'ok':'bad');db.textContent='YoloUNO: '+(s.device_online?'ONLINE':'OFFLINE');
+  const mb=el('mqttBadge');mb.className='badge '+(s.cloud_enabled?(s.mqtt_online?'ok':'bad'):'');mb.textContent='CoreIOT: '+(s.cloud_enabled?(s.mqtt_online?'CONNECTED':'OFFLINE'):'TEST MODE');
+  el('url').textContent=s.yolouno_url;el('version').textContent=d.firmware_version||'--';el('sample').textContent=s.last_sample_at||'--';el('publish').textContent=s.last_cloud_at||'--';el('error').textContent=s.error||'';
+  el('events').innerHTML='';(s.events||[]).forEach(e=>{const p=document.createElement('div');p.className='log';p.textContent='['+e.at+'] '+e.text;el('events').appendChild(p)});
+}
+async function load(){if(busy)return;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);lastSnapshot=await r.json();render(lastSnapshot);
+  if(el('feedback').textContent===I18N.en.loading||el('feedback').textContent===I18N.vi.loading)el('feedback').textContent='OK';
+}catch(e){el('feedback').textContent=I18N[lang].loadFail+e.message}}
+async function command(path,payload){if(busy)return;busy=true;el('feedback').textContent=I18N[lang].sending;try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!r.ok)throw Error(await r.text());el('feedback').textContent=I18N[lang].sent}catch(e){el('feedback').textContent=I18N[lang].errPrefix+e.message}finally{busy=false;await load()}}
+function sendMode(mode){command('/api/mode',{mode})}function sendFan(fan){command('/api/fan',{fan})}
+function sendSpeed(value){command('/api/fan-speed',{fan_speed:Number(value)})}
+applyLang();load();setInterval(load,2500);
+</script></body></html>

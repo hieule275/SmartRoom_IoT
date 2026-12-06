@@ -11,8 +11,51 @@
 #include <math.h>
 #include <string.h>
 #include "model_t04.h"
+#include "coreiot_ota.h"
 
-// Use the same physical pinout and libraries as the previously working project.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+
+#ifndef SECRET_AP_SSID
+#define SECRET_AP_SSID "SmartRoom-YoloUNO"
+#endif
+#ifndef SECRET_AP_PASSWORD
+#define SECRET_AP_PASSWORD "CHANGE_ME_AP_PASSWORD"
+#endif
+#ifndef SECRET_WIFI_SSID
+#define SECRET_WIFI_SSID "CHANGE_ME_WIFI_SSID"
+#endif
+#ifndef SECRET_WIFI_PASSWORD
+#define SECRET_WIFI_PASSWORD "CHANGE_ME_WIFI_PASSWORD"
+#endif
+#ifndef SECRET_MQTT_TOKEN
+#define SECRET_MQTT_TOKEN "CHANGE_ME_MQTT_TOKEN"
+#endif
+#ifndef SECRET_OTA_PASSWORD
+#define SECRET_OTA_PASSWORD "CHANGE_ME_OTA_PASSWORD"
+#endif
+#ifndef SECRET_COREIOT_HOST
+#define SECRET_COREIOT_HOST "app.coreiot.io"
+#endif
+#ifndef SECRET_COREIOT_HTTP_URL
+#define SECRET_COREIOT_HTTP_URL "http://app.coreiot.io"
+#endif
+
+#ifndef FIRMWARE_TITLE
+#define FIRMWARE_TITLE "SmartRoom-YoloUNO"
+#endif
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "T14-OTA-PWM-v4"
+#endif
+#ifndef COREIOT_OTA_ENABLED
+#define COREIOT_OTA_ENABLED 0
+#endif
+#ifndef COREIOT_OTA_POLL_MS
+#define COREIOT_OTA_POLL_MS 30000
+#endif
+
+// Hardware pinout for YoloUNO ESP32-S3 (I2C: DHT20 @ 0x38, LCD 16x2 @ 0x21; Fan PWM on GPIO 6).
 constexpr uint8_t I2C_SDA = 11, I2C_SCL = 12, FAN_PIN = 6, LCD_ADDRESS = 0x21;
 // PWM validated on the OhStem mini-fan module at GPIO 6.
 constexpr uint32_t FAN_PWM_HZ = 1000;
@@ -24,20 +67,19 @@ constexpr uint32_t TELEMETRY_INTERVAL_MS = 5000;
 constexpr uint32_t WIFI_RETRY_MS = 10000, MQTT_RETRY_MS = 5000;
 constexpr uint32_t ML_MINUTE_MS = 60000;
 
-const char* AP_SSID = "SmartRoom-YoloUNO";
-const char* AP_PASSWORD = "smartroom123";
-// Enter your own credentials locally. Never publish them in screenshots/repositories.
-const char* WIFI_SSID = "Cafe";
-const char* WIFI_PASSWORD = "hieu2005";
-const char* MQTT_TOKEN = "hieule27";
-// Set a unique password locally and use the same password in PlatformIO OTA upload_flags.
-const char* OTA_PASSWORD = "smartroom123";
+const char* AP_SSID = SECRET_AP_SSID;
+const char* AP_PASSWORD = SECRET_AP_PASSWORD;
+// Configure real credentials in include/secrets.h (copied from include/secrets.example.h).
+const char* WIFI_SSID = SECRET_WIFI_SSID;
+const char* WIFI_PASSWORD = SECRET_WIFI_PASSWORD;
+const char* MQTT_TOKEN = SECRET_MQTT_TOKEN;
+// Must match --auth in platformio_override.ini (or platformio.ini).
+const char* OTA_PASSWORD = SECRET_OTA_PASSWORD;
 const char* OTA_HOSTNAME = "smartroom-yolouno";
-const char* FIRMWARE_VERSION = "T14-OTA-PWM-v4";
 constexpr uint16_t OTA_PORT = 3232;
-const char* MQTT_HOST = "app.coreiot.io";
-// T08: Gateway is the sole CoreIOT telemetry/RPC path in this firmware.
-// The device still supports local Web Server, TinyML and ArduinoOTA.
+const char* MQTT_HOST = SECRET_COREIOT_HOST;
+// T08: Windows Gateway handles CoreIOT MQTT telemetry/RPC so only one MQTT client uses the device token.
+// The firmware provides on-device TinyML, Web Server, ArduinoOTA, and optional CoreIOT HTTP OTA.
 constexpr bool DIRECT_COREIOT_ENABLED = false;
 constexpr uint16_t MQTT_PORT = 1883;
 const char* TELEMETRY_TOPIC = "v1/devices/me/telemetry";
@@ -57,8 +99,17 @@ uint8_t fanSpeed = 0;
 uint8_t manualFanSpeed = 60; // Remember the user's preferred manual speed.
 uint8_t autoFanStep = 0;
 bool otaStarted = false;
+bool localOtaInProgress = false;
 bool otaPasswordWarningPrinted = false;
+bool wifiWarningPrinted = false;
+bool mqttTokenWarningPrinted = false;
 uint32_t lastReadMs = 0, lastTelemetryMs = 0;
+
+bool isPlaceholderSecret(const char* value) {
+  return !value || value[0] == '\0' ||
+         strncmp(value, "CHANGE_ME_", 10) == 0 ||
+         strncmp(value, "REPLACE_", 8) == 0;
+}
 uint32_t lastWiFiRetryMs = 0, lastMQTTRetryMs = 0;
 char previousLCD[2][17] = {{0},{0}};
 
@@ -76,12 +127,13 @@ void updateLCD();
 void sendTelemetry();
 
 const char INDEX_HTML[] PROGMEM = R"HTML(
-<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Smart Room | YoloUNO TinyML</title>
 <style>
 *{box-sizing:border-box}body{font-family:system-ui,Arial,sans-serif;background:#f3f6fb;color:#172334;margin:0}
 main{max-width:720px;margin:28px auto;padding:16px}h1,.sub{text-align:center}.sub,.label{color:#64748b}
+.topbar{display:flex;justify-content:flex-end}.lang-btn{background:#e2e8f0;color:#1e293b;padding:5px 11px;font-size:12px;font-weight:700;border-radius:999px;margin:0}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.card{background:white;padding:20px;border-radius:14px;box-shadow:0 3px 12px #00000012;margin-bottom:14px}
 .label{font-size:14px}.value{font-size:30px;font-weight:750;margin-top:7px}.center{text-align:center}
 .state{font-size:26px;font-weight:700;margin:10px}.on{color:#15803d}.off{color:#64748b}
@@ -89,46 +141,61 @@ button{border:0;color:white;background:#2563eb;border-radius:9px;padding:12px 18
 .secondary{background:#475569}.turnon{background:#15803d}.turnoff{background:#dc2626}button:disabled{opacity:.4;cursor:not-allowed}
 #message{font-size:13px;text-align:center;color:#64748b}@media(max-width:430px){.grid{grid-template-columns:1fr}}
 </style></head><body><main>
+<div class="topbar"><button id="langBtn" class="lang-btn" type="button" onclick="toggleLang()">VI</button></div>
 <h1>Smart Room</h1><p class="sub">YoloUNO ESP32-S3 | DHT20 | LCD | Fan | TinyML</p>
-<section class="grid"><div class="card"><div class="label">Temperature</div><div id="temp" class="value">-- °C</div></div>
-<div class="card"><div class="label">Humidity</div><div id="hum" class="value">-- %</div></div></section>
-<section class="grid"><div class="card"><div class="label">AI forecast T +5 min</div><div id="pt" class="value">Waiting...</div></div>
-<div class="card"><div class="label">AI forecast H +5 min</div><div id="ph" class="value">Waiting...</div></div></section>
-<section class="card center"><div class="label">Fan</div><div id="fan" class="state off">OFF</div>
-<p>Mode: <strong id="mode">AUTO</strong></p>
+<section class="grid"><div class="card"><div id="lTemp" class="label">Temperature</div><div id="temp" class="value">-- °C</div></div>
+<div class="card"><div id="lHum" class="label">Humidity</div><div id="hum" class="value">-- %</div></div></section>
+<section class="grid"><div class="card"><div id="lPt" class="label">AI forecast T +5 min</div><div id="pt" class="value">Waiting...</div></div>
+<div class="card"><div id="lPh" class="label">AI forecast H +5 min</div><div id="ph" class="value">Waiting...</div></div></section>
+<section class="card center"><div id="lFan" class="label">Fan</div><div id="fan" class="state off">OFF</div>
+<p><span id="lMode">Mode</span>: <strong id="mode">AUTO</strong></p>
 <button onclick="setMode('auto')">AUTO</button><button class="secondary" onclick="setMode('manual')">MANUAL</button><div>
 <button id="btnOn" class="turnon" onclick="setFan('on')" disabled>Turn ON</button>
 <button id="btnOff" class="turnoff" onclick="setFan('off')" disabled>Turn OFF</button></div>
-<div style="margin:14px auto;max-width:400px"><label for="fanSpeed">PWM speed: <strong id="fanSpeedValue">0%</strong></label>
+<div style="margin:14px auto;max-width:400px"><label for="fanSpeed"><span id="lPwm">PWM speed</span>: <strong id="fanSpeedValue">0%</strong></label>
 <input id="fanSpeed" type="range" min="0" max="100" step="10" value="0" style="width:100%" disabled
  oninput="document.getElementById('fanSpeedValue').textContent=this.value+'%'"
  onchange="setSpeed(this.value)"></div>
-<p class="label">AUTO: &lt;28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.</p></section>
-<section class="card center">Sensor: <strong id="sensor">Checking...</strong></section><p id="message">Connecting...</p>
+<p id="lAuto" class="label">AUTO: &lt;28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.</p></section>
+<section class="card center"><span id="lSensor">Sensor</span>: <strong id="sensor">Checking...</strong> | Firmware: <strong id="fw">--</strong> | OTA: <strong id="ota">--</strong></section><p id="message">Connecting...</p>
 <script>
-let commandBusy=false,polling=false,revision=0;
-function renderStatus(d){
+const T={
+ en:{btn:'VI',temp:'Temperature',hum:'Humidity',pt:'AI forecast T +5 min',ph:'AI forecast H +5 min',fan:'Fan',mode:'Mode',on:'Turn ON',off:'Turn OFF',pwm:'PWM speed',auto:'AUTO: <28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.',sensor:'Sensor',ok:'Connected',err:'Read error',wait:'Waiting...',conn:'Connecting...',ready:'Connected to YoloUNO',send:'Sending command...',cfail:'Connection failed: ',kfail:'Command failed: '},
+ vi:{btn:'EN',temp:'Nhiệt độ',hum:'Độ ẩm',pt:'Dự báo AI T +5 phút',ph:'Dự báo AI H +5 phút',fan:'Quạt',mode:'Chế độ',on:'Bật quạt',off:'Tắt quạt',pwm:'Tốc độ PWM',auto:'AUTO: <28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.',sensor:'Cảm biến',ok:'Đã kết nối',err:'Lỗi đọc',wait:'Đang chờ...',conn:'Đang kết nối...',ready:'Đã kết nối YoloUNO',send:'Đang gửi lệnh...',cfail:'Lỗi kết nối: ',kfail:'Lệnh thất bại: '}
+};
+let lang=(localStorage.getItem('smartroom_lang')==='vi')?'vi':'en',lastData=null,commandBusy=false,polling=false,revision=0;
+function applyLang(){const t=T[lang];document.documentElement.lang=lang;
+ document.getElementById('langBtn').textContent=t.btn;document.getElementById('lTemp').textContent=t.temp;document.getElementById('lHum').textContent=t.hum;
+ document.getElementById('lPt').textContent=t.pt;document.getElementById('lPh').textContent=t.ph;document.getElementById('lFan').textContent=t.fan;
+ document.getElementById('lMode').textContent=t.mode;document.getElementById('btnOn').textContent=t.on;document.getElementById('btnOff').textContent=t.off;
+ document.getElementById('lPwm').textContent=t.pwm;document.getElementById('lAuto').textContent=t.auto;document.getElementById('lSensor').textContent=t.sensor;
+ if(!lastData){document.getElementById('pt').textContent=t.wait;document.getElementById('ph').textContent=t.wait;document.getElementById('message').textContent=t.conn;}
+ else renderStatus(lastData);}
+function toggleLang(){lang=lang==='en'?'vi':'en';localStorage.setItem('smartroom_lang',lang);applyLang();}
+function renderStatus(d){lastData=d;const t=T[lang];
 document.getElementById('temp').textContent=d.temperature===null?'-- °C':d.temperature.toFixed(2)+' °C';
 document.getElementById('hum').textContent=d.humidity===null?'-- %':d.humidity.toFixed(2)+' %';
-document.getElementById('pt').textContent=d.pred_temperature_5m===null?'Waiting...':d.pred_temperature_5m.toFixed(2)+' °C';
-document.getElementById('ph').textContent=d.pred_humidity_5m===null?'Waiting...':d.pred_humidity_5m.toFixed(2)+' %';
+document.getElementById('pt').textContent=d.pred_temperature_5m===null?t.wait:d.pred_temperature_5m.toFixed(2)+' °C';
+document.getElementById('ph').textContent=d.pred_humidity_5m===null?t.wait:d.pred_humidity_5m.toFixed(2)+' %';
 const f=document.getElementById('fan');f.textContent=d.fan?'ON':'OFF';f.className='state '+(d.fan?'on':'off');
 const slider=document.getElementById('fanSpeed');slider.value=d.fan_speed;slider.disabled=d.mode!=='manual'||commandBusy;
 document.getElementById('fanSpeedValue').textContent=d.fan_speed+'%';
-document.getElementById('mode').textContent=d.mode.toUpperCase();document.getElementById('sensor').textContent=d.sensor_ok?'Connected':'Read error';
+document.getElementById('mode').textContent=d.mode.toUpperCase();document.getElementById('sensor').textContent=d.sensor_ok?t.ok:t.err;
+document.getElementById('fw').textContent=d.firmware_version||'--';
+document.getElementById('ota').textContent=d.ota_state||'--';
 document.getElementById('btnOn').disabled=d.mode!=='manual'||commandBusy;
 document.getElementById('btnOff').disabled=d.mode!=='manual'||commandBusy;
-document.getElementById('message').textContent='Connected to YoloUNO';}
+document.getElementById('message').textContent=t.ready;}
 async function refresh(){if(commandBusy||polling)return;polling=true;const rev=revision;try{
 const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
 const d=await r.json();if(!commandBusy&&rev===revision)renderStatus(d);
-}catch(e){if(!commandBusy)document.getElementById('message').textContent='Connection failed: '+e.message;}finally{polling=false;}}
-async function command(path){if(commandBusy)return;commandBusy=true;revision++;document.getElementById('message').textContent='Sending command...';try{
+}catch(e){if(!commandBusy)document.getElementById('message').textContent=T[lang].cfail+e.message;}finally{polling=false;}}
+async function command(path){if(commandBusy)return;commandBusy=true;revision++;document.getElementById('message').textContent=T[lang].send;try{
 const r=await fetch(path,{method:'POST',cache:'no-store'});if(!r.ok)throw Error(await r.text());const d=await r.json();commandBusy=false;renderStatus(d);
-}catch(e){commandBusy=false;document.getElementById('message').textContent='Command failed: '+e.message;refresh();}}
+}catch(e){commandBusy=false;document.getElementById('message').textContent=T[lang].kfail+e.message;refresh();}}
 function setMode(v){command('/api/mode?value='+v)}function setFan(v){command('/api/fan?state='+v)}
 function setSpeed(v){command('/api/fan-speed?value='+encodeURIComponent(v))}
-refresh();setInterval(refresh,2000);
+applyLang();refresh();setInterval(refresh,2000);
 </script></main></body></html>
 )HTML";
 
@@ -327,7 +394,7 @@ void onMqttMessage(char* topic,byte* payload,unsigned int length) {
 }
 
 void sendStatus() {
-  StaticJsonDocument<384> doc;
+  StaticJsonDocument<768> doc;
   if (sensorOK) { doc["temperature"]=temperature; doc["humidity"]=humidity; }
   else { doc["temperature"]=nullptr; doc["humidity"]=nullptr; }
   if (predictionOK) {
@@ -341,7 +408,16 @@ void sendStatus() {
   doc["fan_speed"]=fanSpeed;
   doc["mode"]=autoMode?"auto":"manual";
   doc["sensor_ok"]=sensorOK;
+  doc["firmware_title"]=FIRMWARE_TITLE;
   doc["firmware_version"]=FIRMWARE_VERSION;
+  doc["local_ota_ready"]=otaStarted;
+  doc["coreiot_ota_enabled"]=CoreIotOta::isEnabled();
+  doc["ota_state"]=CoreIotOta::isEnabled() ? CoreIotOta::state()
+                                          : (otaStarted ? "LOCAL_READY" : "LOCAL_WAITING");
+  if (CoreIotOta::targetVersion()[0] != '\0') doc["ota_target_version"]=CoreIotOta::targetVersion();
+  else doc["ota_target_version"]=nullptr;
+  if (CoreIotOta::error()[0] != '\0') doc["ota_error"]=CoreIotOta::error();
+  else doc["ota_error"]=nullptr;
   String json;
   serializeJson(doc,json);
   server.sendHeader("Cache-Control","no-store");
@@ -387,16 +463,32 @@ void handleFanSpeed() {
 
 void startWiFi() {
   WiFi.mode(WIFI_AP_STA);
-  if (WiFi.softAP(AP_SSID,AP_PASSWORD)) {
-    Serial.printf("Local WiFi SSID: %s\n",AP_SSID);
+  if (isPlaceholderSecret(AP_PASSWORD) || strlen(AP_PASSWORD) < 8) {
+    Serial.println("[WiFi AP] Using open SoftAP (set >=8 char SECRET_AP_PASSWORD in include/secrets.h to secure)");
+    if (WiFi.softAP(AP_SSID)) {
+      Serial.printf("Local WiFi SSID: %s\n", AP_SSID);
+      Serial.print("Web Server IP: ");
+      Serial.println(WiFi.softAPIP());
+    } else Serial.println("WiFi AP failed!");
+  } else if (WiFi.softAP(AP_SSID, AP_PASSWORD)) {
+    Serial.printf("Local WiFi SSID: %s\n", AP_SSID);
     Serial.print("Web Server IP: ");
     Serial.println(WiFi.softAPIP());
   } else Serial.println("WiFi AP failed!");
-  WiFi.begin(WIFI_SSID,WIFI_PASSWORD);
+
+  if (isPlaceholderSecret(WIFI_SSID)) {
+    if (!wifiWarningPrinted) {
+      Serial.println("[WiFi] STA disabled: copy include/secrets.example.h to include/secrets.h and set SECRET_WIFI_SSID");
+      wifiWarningPrinted = true;
+    }
+    return;
+  }
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.println("Connecting to Internet WiFi...");
 }
 
 void maintainWiFi() {
+  if (isPlaceholderSecret(WIFI_SSID)) return;
   if (WiFi.status()==WL_CONNECTED) return;
   uint32_t now=millis();
   if (now-lastWiFiRetryMs >= WIFI_RETRY_MS) {
@@ -406,13 +498,14 @@ void maintainWiFi() {
 }
 
 // ArduinoOTA listens only on the Internet/LAN (STA) connection.
-// Do not activate with the example password.
+// Do not activate with a placeholder or short password.
 void maintainOTA() {
+  if (CoreIotOta::isBusy()) return;
   if (WiFi.status() != WL_CONNECTED) return;
   if (!otaStarted) {
-    if (strcmp(OTA_PASSWORD, "CHANGE_ME_OTA_PASSWORD") == 0 || strlen(OTA_PASSWORD) < 8) {
+    if (isPlaceholderSecret(OTA_PASSWORD) || strlen(OTA_PASSWORD) < 8) {
       if (!otaPasswordWarningPrinted) {
-        Serial.println("[OTA] Disabled: set a unique OTA_PASSWORD (at least 8 characters)");
+        Serial.println("[OTA] Disabled: set a unique SECRET_OTA_PASSWORD (at least 8 characters) in include/secrets.h");
         otaPasswordWarningPrinted = true;
       }
       return;
@@ -421,10 +514,14 @@ void maintainOTA() {
     ArduinoOTA.setPort(OTA_PORT);
     ArduinoOTA.setPassword(OTA_PASSWORD);
     ArduinoOTA.onStart([]() {
+      localOtaInProgress = true;
       setFan(false); // Leave the fan in a safe known state during firmware upload.
       Serial.println("[OTA] Upload started; fan OFF");
     });
-    ArduinoOTA.onEnd([]() { Serial.println("\n[OTA] Upload complete; restarting"); });
+    ArduinoOTA.onEnd([]() {
+      localOtaInProgress = false;
+      Serial.println("\n[OTA] Upload complete; restarting");
+    });
     ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
       if (total == 0) return;
       static int previousPercent = -10;
@@ -435,6 +532,7 @@ void maintainOTA() {
       }
     });
     ArduinoOTA.onError([](ota_error_t error) {
+      localOtaInProgress = false;
       Serial.printf("[OTA] Error %u\n", (unsigned int)error);
     });
     ArduinoOTA.begin();
@@ -447,6 +545,13 @@ void maintainOTA() {
 
 void maintainMQTT() {
   if (!DIRECT_COREIOT_ENABLED) return;
+  if (isPlaceholderSecret(MQTT_TOKEN)) {
+    if (!mqttTokenWarningPrinted) {
+      Serial.println("[MQTT] Disabled: set SECRET_MQTT_TOKEN in include/secrets.h");
+      mqttTokenWarningPrinted = true;
+    }
+    return;
+  }
   if (WiFi.status()!=WL_CONNECTED) return;
   if (mqtt.connected()) { mqtt.loop(); return; }
   uint32_t now=millis();
@@ -464,7 +569,8 @@ void maintainMQTT() {
 void setup() {
   Serial.begin(115200);
   delay(2000);
-  Serial.printf("=== SMART ROOM: TinyML + CoreIOT + OTA | %s ===\n", FIRMWARE_VERSION);
+  Serial.printf("=== SMART ROOM: TinyML + CoreIOT + OTA | %s (%s) ===\n",
+                FIRMWARE_VERSION, FIRMWARE_TITLE);
   if (!ledcAttach(FAN_PIN, FAN_PWM_HZ, FAN_PWM_BITS)) {
     Serial.println("ERROR: FAN PWM initialization failed");
   }
@@ -492,12 +598,32 @@ void setup() {
   readSensor();
   lastReadMs=millis();
   lastTelemetryMs=millis();
+  CoreIotOta::begin({
+    SECRET_COREIOT_HTTP_URL,
+    MQTT_TOKEN,
+    FIRMWARE_TITLE,
+    FIRMWARE_VERSION,
+    COREIOT_OTA_POLL_MS,
+    [](const char* targetVersion) {
+      setFan(false);
+      lcdLine(0, "CoreIOT OTA");
+      lcdLine(1, targetVersion ? targetVersion : "Downloading...");
+      Serial.printf("[CoreIOT OTA] Fan OFF for update -> %s\n",
+                    targetVersion ? targetVersion : "");
+    },
+    [](const char* reason) {
+      Serial.printf("[CoreIOT OTA] Resuming normal loop after failure: %s\n",
+                    reason ? reason : "unknown");
+      updateLCD();
+    }
+  });
   Serial.println("System ready. TinyML needs 6 full minutes of data.");
 }
 
 void loop() {
   server.handleClient();
   maintainOTA();
+  CoreIotOta::loop(WiFi.status() == WL_CONNECTED, localOtaInProgress);
   uint32_t now=millis();
   maintainMlSampling(now); // Close the minute BEFORE the next sensor read.
   if (now-lastReadMs>=SENSOR_INTERVAL_MS) {
