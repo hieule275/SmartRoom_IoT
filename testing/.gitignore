@@ -1,0 +1,3 @@
+# Ignore generated local benchmark artifacts (keep scripts & README tracked)
+results/
+__pycache__/
