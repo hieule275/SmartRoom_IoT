@@ -120,7 +120,8 @@ class Gateway:
         if not data or not data.get("sensor_ok"):
             return
         keys = ("temperature", "humidity", "fan", "fan_speed", "mode", "pred_temperature_5m",
-                "pred_humidity_5m", "firmware_version")
+                "pred_humidity_5m", "tinyml_inference_us", "tinyml_inference_avg_us",
+                "firmware_version")
         payload = {k: data[k] for k in keys if k in data and data[k] is not None}
         with self.lock:
             recent = [(t, h) for when, t, h in self.history if time.monotonic() - when <= 60]

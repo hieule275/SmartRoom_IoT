@@ -43,7 +43,8 @@ pre{font-size:12px;white-space:pre-wrap;max-height:180px;overflow:auto;color:#b9
       <p class="muted" id="feedback">Loading...</p>
     </div>
     <div class="card"><div id="lblDiag" class="label">Gateway Diagnostics</div><p>YoloUNO: <code id="url">--</code></p>
-      <p><span id="lblFirmware">Firmware</span>: <strong id="version">--</strong></p><p><span id="lblSample">Last sample (UTC)</span>: <span id="sample">--</span></p>
+      <p><span id="lblFirmware">Firmware</span>: <strong id="version">--</strong></p>
+      <p><span id="lblMlTime">TinyML inference</span>: <strong id="mlTime">--</strong></p><p><span id="lblSample">Last sample (UTC)</span>: <span id="sample">--</span></p>
       <p><span id="lblPublish">Last cloud publish (UTC)</span>: <span id="publish">--</span></p><p id="error" class="err"></p>
     </div>
   </section>
@@ -55,14 +56,14 @@ const I18N={
       temp:'Temperature',hum:'Humidity',predT:'AI · +5min temperature',predH:'AI · +5min humidity',
       fanCtrl:'Fan Control',mode:'Mode',fanOn:'Fan ON',fanOff:'Fan OFF',pwm:'PWM Fan Speed (MANUAL)',
       autoHint:'AUTO adjusts by temperature; nonzero PWM below 40% is raised to 40% to avoid motor stall.',
-      diag:'Gateway Diagnostics',fw:'Firmware',sample:'Last sample (UTC)',publish:'Last cloud publish (UTC)',
+      diag:'Gateway Diagnostics',fw:'Firmware',mlTime:'TinyML inference',sample:'Last sample (UTC)',publish:'Last cloud publish (UTC)',
       events:'Gateway Events',loading:'Loading...',sending:'Sending command...',sent:'Command sent successfully',
       loadFail:'Load failed: ',errPrefix:'Error: ',waiting:'Waiting...'},
   vi:{btn:'EN',title:'Smart Room Gateway',sub:'T08 · Local IoT Gateway | T10 · Giao diện giám sát Gateway',
       temp:'Nhiệt độ',hum:'Độ ẩm',predT:'AI · Dự báo +5 phút nhiệt độ',predH:'AI · Dự báo +5 phút độ ẩm',
       fanCtrl:'Điều khiển quạt',mode:'Chế độ',fanOn:'Bật quạt',fanOff:'Tắt quạt',pwm:'Tốc độ quạt PWM (MANUAL)',
       autoHint:'AUTO tự điều chỉnh theo nhiệt độ; PWM khác 0 dưới 40% được nâng lên 40% để tránh kẹt motor.',
-      diag:'Chẩn đoán Gateway',fw:'Firmware',sample:'Mẫu gần nhất (UTC)',publish:'Gửi cloud gần nhất (UTC)',
+      diag:'Chẩn đoán Gateway',fw:'Firmware',mlTime:'Thời gian suy luận TinyML',sample:'Mẫu gần nhất (UTC)',publish:'Gửi cloud gần nhất (UTC)',
       events:'Nhật ký Gateway',loading:'Đang tải...',sending:'Đang gửi lệnh...',sent:'Đã gửi lệnh thành công',
       loadFail:'Lỗi tải dữ liệu: ',errPrefix:'Lỗi: ',waiting:'Đang chờ...'}
 };
@@ -74,7 +75,7 @@ function applyLang(){
   el('lblTemp').textContent=t.temp;el('lblHum').textContent=t.hum;el('lblPredT').textContent=t.predT;el('lblPredH').textContent=t.predH;
   el('lblFanCtrl').textContent=t.fanCtrl;el('lblMode').textContent=t.mode;el('fanOn').textContent=t.fanOn;el('fanOff').textContent=t.fanOff;
   el('lblPwm').textContent=t.pwm;el('lblAutoHint').textContent=t.autoHint;el('lblDiag').textContent=t.diag;
-  el('lblFirmware').textContent=t.fw;el('lblSample').textContent=t.sample;el('lblPublish').textContent=t.publish;
+  el('lblFirmware').textContent=t.fw;el('lblMlTime').textContent=t.mlTime;el('lblSample').textContent=t.sample;el('lblPublish').textContent=t.publish;
   el('lblEvents').textContent=t.events;
   if(!lastSnapshot){el('feedback').textContent=t.loading;el('events').textContent=t.waiting;}
 }
@@ -90,7 +91,11 @@ function render(s){
   el('speedText').textContent=Number.isInteger(d.fan_speed)?d.fan_speed+' %':'-- %';
   const db=el('deviceBadge');db.className='badge '+(s.device_online?'ok':'bad');db.textContent='YoloUNO: '+(s.device_online?'ONLINE':'OFFLINE');
   const mb=el('mqttBadge');mb.className='badge '+(s.cloud_enabled?(s.mqtt_online?'ok':'bad'):'');mb.textContent='CoreIOT: '+(s.cloud_enabled?(s.mqtt_online?'CONNECTED':'OFFLINE'):'TEST MODE');
-  el('url').textContent=s.yolouno_url;el('version').textContent=d.firmware_version||'--';el('sample').textContent=s.last_sample_at||'--';el('publish').textContent=s.last_cloud_at||'--';el('error').textContent=s.error||'';
+  el('url').textContent=s.yolouno_url;el('version').textContent=d.firmware_version||'--';
+  const mlUs=d.tinyml_inference_us,mlAvg=d.tinyml_inference_avg_us,mlN=d.tinyml_inference_count;
+  el('mlTime').textContent=(typeof mlUs==='number'&&Number.isFinite(mlUs))
+    ?(mlUs+' µs'+(typeof mlAvg==='number'&&Number.isFinite(mlAvg)?' (avg '+mlAvg.toFixed(1)+' µs, n='+(mlN||1)+')':'')):'--';
+  el('sample').textContent=s.last_sample_at||'--';el('publish').textContent=s.last_cloud_at||'--';el('error').textContent=s.error||'';
   el('events').innerHTML='';(s.events||[]).forEach(e=>{const p=document.createElement('div');p.className='log';p.textContent='['+e.at+'] '+e.text;el('events').appendChild(p)});
 }
 async function load(){if(busy)return;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);lastSnapshot=await r.json();render(lastSnapshot);

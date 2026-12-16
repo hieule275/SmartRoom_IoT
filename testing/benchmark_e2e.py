@@ -147,6 +147,36 @@ def benchmark_device(device_url: str, trials: int) -> tuple[list[MetricResult], 
         and last_status.get("pred_humidity_5m") is not None
     )
 
+    # 1b. On-device TinyML microsecond inference latency benchmark (if firmware supports it)
+    ml_avg_samples: list[float] = []
+    ml_min_single: float | None = None
+    ml_max_single: float | None = None
+    last_bench: dict = {}
+    for _ in range(trials):
+        bench_code, bench_body, _ = http_json(base + "/api/tinyml/benchmark?runs=100")
+        if bench_code != 200 or not isinstance(bench_body, dict) or not isinstance(bench_body.get("avg_us"), (int, float)):
+            break
+        last_bench = bench_body
+        ml_avg_samples.append(float(bench_body["avg_us"]))
+        cur_min = float(bench_body.get("min_us", bench_body["avg_us"]))
+        cur_max = float(bench_body.get("max_us", bench_body["avg_us"]))
+        ml_min_single = cur_min if ml_min_single is None else min(ml_min_single, cur_min)
+        ml_max_single = cur_max if ml_max_single is None else max(ml_max_single, cur_max)
+    if ml_avg_samples:
+        checks["tinyml_benchmark"] = last_bench
+        results.append(MetricResult(
+            name="On-Device TinyML MLP Inference Time (100-run avg)",
+            unit="us",
+            target="< 1,000 us",
+            samples=ml_avg_samples,
+            passed=statistics.fmean(ml_avg_samples) < 1000.0,
+            notes=(
+                f"runs_per_trial={last_bench.get('runs')}, single_min/max={ml_min_single:.0f}/{ml_max_single:.0f} us, "
+                f"bytes={last_bench.get('model_bytes')}, macs={last_bench.get('mac_ops')}, "
+                f"src={last_bench.get('sample_source')}"
+            ),
+        ))
+
     # 2. Functional safety checks + local control actuation latency
     try:
         # Ensure AUTO mode first and verify HTTP 409 guard

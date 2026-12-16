@@ -122,6 +122,18 @@ uint16_t mlValidReads = 0;
 uint32_t mlBucketStartMs = 0;
 float predTemperature = NAN, predHumidity = NAN;
 bool predictionOK = false;
+uint32_t lastInferenceUs = 0;
+uint32_t minInferenceUs = 0;
+uint32_t maxInferenceUs = 0;
+uint64_t totalInferenceUs = 0;
+uint32_t inferenceCount = 0;
+constexpr size_t TINYML_MODEL_BYTES =
+    sizeof(TinyRoom::XMEAN) + sizeof(TinyRoom::XSCALE) +
+    sizeof(TinyRoom::YMEAN) + sizeof(TinyRoom::YSCALE) +
+    sizeof(TinyRoom::W0) + sizeof(TinyRoom::B0) +
+    sizeof(TinyRoom::W1) + sizeof(TinyRoom::B1) +
+    sizeof(TinyRoom::W2) + sizeof(TinyRoom::B2);
+constexpr uint32_t TINYML_MAC_OPS = 12 * 16 + 16 * 8 + 8 * 2;
 
 void updateLCD();
 void sendTelemetry();
@@ -157,18 +169,18 @@ button{border:0;color:white;background:#2563eb;border-radius:9px;padding:12px 18
  oninput="document.getElementById('fanSpeedValue').textContent=this.value+'%'"
  onchange="setSpeed(this.value)"></div>
 <p id="lAuto" class="label">AUTO: &lt;28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.</p></section>
-<section class="card center"><span id="lSensor">Sensor</span>: <strong id="sensor">Checking...</strong> | Firmware: <strong id="fw">--</strong> | OTA: <strong id="ota">--</strong></section><p id="message">Connecting...</p>
+<section class="card center"><span id="lSensor">Sensor</span>: <strong id="sensor">Checking...</strong> | Firmware: <strong id="fw">--</strong> | OTA: <strong id="ota">--</strong> | <span id="lMlTime">TinyML time</span>: <strong id="mlUs">--</strong></section><p id="message">Connecting...</p>
 <script>
 const T={
- en:{btn:'VI',temp:'Temperature',hum:'Humidity',pt:'AI forecast T +5 min',ph:'AI forecast H +5 min',fan:'Fan',mode:'Mode',on:'Turn ON',off:'Turn OFF',pwm:'PWM speed',auto:'AUTO: <28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.',sensor:'Sensor',ok:'Connected',err:'Read error',wait:'Waiting...',conn:'Connecting...',ready:'Connected to YoloUNO',send:'Sending command...',cfail:'Connection failed: ',kfail:'Command failed: '},
- vi:{btn:'EN',temp:'Nhiệt độ',hum:'Độ ẩm',pt:'Dự báo AI T +5 phút',ph:'Dự báo AI H +5 phút',fan:'Quạt',mode:'Chế độ',on:'Bật quạt',off:'Tắt quạt',pwm:'Tốc độ PWM',auto:'AUTO: <28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.',sensor:'Cảm biến',ok:'Đã kết nối',err:'Lỗi đọc',wait:'Đang chờ...',conn:'Đang kết nối...',ready:'Đã kết nối YoloUNO',send:'Đang gửi lệnh...',cfail:'Lỗi kết nối: ',kfail:'Lệnh thất bại: '}
+ en:{btn:'VI',temp:'Temperature',hum:'Humidity',pt:'AI forecast T +5 min',ph:'AI forecast H +5 min',fan:'Fan',mode:'Mode',on:'Turn ON',off:'Turn OFF',pwm:'PWM speed',auto:'AUTO: <28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.',sensor:'Sensor',mlTime:'TinyML time',ok:'Connected',err:'Read error',wait:'Waiting...',conn:'Connecting...',ready:'Connected to YoloUNO',send:'Sending command...',cfail:'Connection failed: ',kfail:'Command failed: '},
+ vi:{btn:'EN',temp:'Nhiệt độ',hum:'Độ ẩm',pt:'Dự báo AI T +5 phút',ph:'Dự báo AI H +5 phút',fan:'Quạt',mode:'Chế độ',on:'Bật quạt',off:'Tắt quạt',pwm:'Tốc độ PWM',auto:'AUTO: <28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.',sensor:'Cảm biến',mlTime:'Thời gian TinyML',ok:'Đã kết nối',err:'Lỗi đọc',wait:'Đang chờ...',conn:'Đang kết nối...',ready:'Đã kết nối YoloUNO',send:'Đang gửi lệnh...',cfail:'Lỗi kết nối: ',kfail:'Lệnh thất bại: '}
 };
 let lang=(localStorage.getItem('smartroom_lang')==='vi')?'vi':'en',lastData=null,commandBusy=false,polling=false,revision=0;
 function applyLang(){const t=T[lang];document.documentElement.lang=lang;
  document.getElementById('langBtn').textContent=t.btn;document.getElementById('lTemp').textContent=t.temp;document.getElementById('lHum').textContent=t.hum;
  document.getElementById('lPt').textContent=t.pt;document.getElementById('lPh').textContent=t.ph;document.getElementById('lFan').textContent=t.fan;
  document.getElementById('lMode').textContent=t.mode;document.getElementById('btnOn').textContent=t.on;document.getElementById('btnOff').textContent=t.off;
- document.getElementById('lPwm').textContent=t.pwm;document.getElementById('lAuto').textContent=t.auto;document.getElementById('lSensor').textContent=t.sensor;
+ document.getElementById('lPwm').textContent=t.pwm;document.getElementById('lAuto').textContent=t.auto;document.getElementById('lSensor').textContent=t.sensor;document.getElementById('lMlTime').textContent=t.mlTime;
  if(!lastData){document.getElementById('pt').textContent=t.wait;document.getElementById('ph').textContent=t.wait;document.getElementById('message').textContent=t.conn;}
  else renderStatus(lastData);}
 function toggleLang(){lang=lang==='en'?'vi':'en';localStorage.setItem('smartroom_lang',lang);applyLang();}
@@ -183,6 +195,7 @@ document.getElementById('fanSpeedValue').textContent=d.fan_speed+'%';
 document.getElementById('mode').textContent=d.mode.toUpperCase();document.getElementById('sensor').textContent=d.sensor_ok?t.ok:t.err;
 document.getElementById('fw').textContent=d.firmware_version||'--';
 document.getElementById('ota').textContent=d.ota_state||'--';
+document.getElementById('mlUs').textContent=(d.tinyml_inference_us===null||d.tinyml_inference_us===undefined)?'--':d.tinyml_inference_us+' µs';
 document.getElementById('btnOn').disabled=d.mode!=='manual'||commandBusy;
 document.getElementById('btnOff').disabled=d.mode!=='manual'||commandBusy;
 document.getElementById('message').textContent=t.ready;}
@@ -244,6 +257,34 @@ void updateLCD() {
   lcdLine(1, b);
 }
 
+// Measure a single TinyML MLP forward pass in microseconds.
+// Compiler memory barriers prevent reordering micros() across the inlined predict() call.
+uint32_t runTinyMlInference(const float samples[12], float out[2]) {
+  __asm__ __volatile__("" ::: "memory");
+  const uint32_t startUs = micros();
+  TinyRoom::predict(samples, out);
+  __asm__ __volatile__("" ::: "memory");
+  return micros() - startUs;
+}
+
+void recordInferenceTiming(uint32_t elapsedUs) {
+  lastInferenceUs = elapsedUs;
+  if (inferenceCount == 0) {
+    minInferenceUs = elapsedUs;
+    maxInferenceUs = elapsedUs;
+  } else {
+    if (elapsedUs < minInferenceUs) minInferenceUs = elapsedUs;
+    if (elapsedUs > maxInferenceUs) maxInferenceUs = elapsedUs;
+  }
+  totalInferenceUs += elapsedUs;
+  inferenceCount++;
+}
+
+float avgInferenceUs() {
+  if (inferenceCount == 0) return 0.0f;
+  return (float)totalInferenceUs / (float)inferenceCount;
+}
+
 // Runs every completed minute, independently of MQTT/Wi-Fi.
 void finishMlMinute() {
   if (mlValidReads == 0) {
@@ -266,12 +307,17 @@ void finishMlMinute() {
     }
     if (mlCount == 6) {
       float forecast[2];
-      TinyRoom::predict(mlSamples, forecast); // Real MLP inference on ESP32-S3.
+      const uint32_t inferUs = runTinyMlInference(mlSamples, forecast); // Real MLP inference on ESP32-S3.
       predictionOK = isfinite(forecast[0]) && isfinite(forecast[1]);
       if (predictionOK) {
         predTemperature = forecast[0];
         predHumidity = forecast[1];
-        Serial.printf("TinyML +5m: T=%.2f C | H=%.2f %%\n",predTemperature,predHumidity);
+        recordInferenceTiming(inferUs);
+        Serial.printf("TinyML +5m: T=%.2f C | H=%.2f %% | Inference: %lu us (avg=%.1f us, min=%lu, max=%lu, n=%lu)\n",
+                      predTemperature, predHumidity,
+                      (unsigned long)lastInferenceUs, avgInferenceUs(),
+                      (unsigned long)minInferenceUs, (unsigned long)maxInferenceUs,
+                      (unsigned long)inferenceCount);
       } else {
         predTemperature = predHumidity = NAN;
         Serial.println("TinyML invalid prediction");
@@ -326,7 +372,7 @@ void readSensor() {
 
 void sendTelemetry() {
   if (!mqtt.connected() || !sensorOK) return;
-  StaticJsonDocument<384> doc;
+  StaticJsonDocument<512> doc;
   doc["temperature"] = temperature;
   doc["humidity"] = humidity;
   doc["fan"] = fanOn;
@@ -336,8 +382,9 @@ void sendTelemetry() {
   if (predictionOK) {
     doc["pred_temperature_5m"] = predTemperature;
     doc["pred_humidity_5m"] = predHumidity;
+    doc["tinyml_inference_us"] = lastInferenceUs;
   }
-  char payload[384];
+  char payload[512];
   serializeJson(doc,payload,sizeof(payload));
   bool sent = mqtt.publish(TELEMETRY_TOPIC,payload);
   Serial.printf("Telemetry: %s | %s\n",sent?"SENT":"FAILED",payload);
@@ -394,16 +441,28 @@ void onMqttMessage(char* topic,byte* payload,unsigned int length) {
 }
 
 void sendStatus() {
-  StaticJsonDocument<768> doc;
+  StaticJsonDocument<1024> doc;
   if (sensorOK) { doc["temperature"]=temperature; doc["humidity"]=humidity; }
   else { doc["temperature"]=nullptr; doc["humidity"]=nullptr; }
   if (predictionOK) {
     doc["pred_temperature_5m"]=predTemperature;
     doc["pred_humidity_5m"]=predHumidity;
+    doc["tinyml_inference_us"]=lastInferenceUs;
   } else {
     doc["pred_temperature_5m"]=nullptr;
     doc["pred_humidity_5m"]=nullptr;
+    doc["tinyml_inference_us"]=nullptr;
   }
+  if (inferenceCount > 0) {
+    doc["tinyml_inference_avg_us"]=roundf(avgInferenceUs() * 10.0f) / 10.0f;
+    doc["tinyml_inference_min_us"]=minInferenceUs;
+    doc["tinyml_inference_max_us"]=maxInferenceUs;
+  } else {
+    doc["tinyml_inference_avg_us"]=nullptr;
+    doc["tinyml_inference_min_us"]=nullptr;
+    doc["tinyml_inference_max_us"]=nullptr;
+  }
+  doc["tinyml_inference_count"]=inferenceCount;
   doc["fan"]=fanOn;
   doc["fan_speed"]=fanSpeed;
   doc["mode"]=autoMode?"auto":"manual";
@@ -422,6 +481,76 @@ void sendStatus() {
   serializeJson(doc,json);
   server.sendHeader("Cache-Control","no-store");
   server.send(200,"application/json",json);
+}
+
+// On-demand TinyML microsecond latency benchmark without mutating room/controller state.
+void handleTinyMlBenchmark() {
+  uint16_t runs = 100;
+  if (server.hasArg("runs")) {
+    String raw = server.arg("runs");
+    if (raw.isEmpty() || raw.length() > 4) {
+      server.send(400, "text/plain", "Integer 1..1000 required");
+      return;
+    }
+    for (size_t i = 0; i < raw.length(); i++) {
+      if (raw[i] < '0' || raw[i] > '9') {
+        server.send(400, "text/plain", "Integer 1..1000 required");
+        return;
+      }
+    }
+    int parsed = raw.toInt();
+    if (parsed < 1 || parsed > 1000) {
+      server.send(400, "text/plain", "Integer 1..1000 required");
+      return;
+    }
+    runs = (uint16_t)parsed;
+  }
+
+  float benchInput[12];
+  const bool liveWindow = (mlCount == 6);
+  memcpy(benchInput, liveWindow ? mlSamples : TinyRoom::XMEAN, sizeof(benchInput));
+
+  float forecast[2] = {0.0f, 0.0f};
+  volatile float sink = 0.0f;
+  uint32_t minUs = 0xFFFFFFFFu;
+  uint32_t maxUs = 0;
+  uint32_t sumUs = 0;
+
+  // Warm up instruction/data caches before timing loop.
+  runTinyMlInference(benchInput, forecast);
+  sink += forecast[0] + forecast[1];
+
+  for (uint16_t i = 0; i < runs; i++) {
+    __asm__ __volatile__("" : "+m"(benchInput) :: "memory");
+    const uint32_t dt = runTinyMlInference(benchInput, forecast);
+    sink += forecast[0] + forecast[1];
+    if (dt < minUs) minUs = dt;
+    if (dt > maxUs) maxUs = dt;
+    sumUs += dt;
+  }
+  (void)sink;
+
+  const float avgUs = (float)sumUs / (float)runs;
+  Serial.printf("[TinyML Benchmark] runs=%u | avg=%.2f us | min=%lu us | max=%lu us | total=%lu us\n",
+                (unsigned)runs, avgUs, (unsigned long)minUs, (unsigned long)maxUs,
+                (unsigned long)sumUs);
+
+  StaticJsonDocument<512> doc;
+  doc["runs"] = runs;
+  doc["total_us"] = sumUs;
+  doc["avg_us"] = roundf(avgUs * 100.0f) / 100.0f;
+  doc["min_us"] = minUs;
+  doc["max_us"] = maxUs;
+  doc["model_bytes"] = (uint32_t)TINYML_MODEL_BYTES;
+  doc["mac_ops"] = TINYML_MAC_OPS;
+  doc["sample_source"] = liveWindow ? "live_6m_window" : "xmean_nominal";
+  doc["pred_temperature_5m"] = roundf(forecast[0] * 100.0f) / 100.0f;
+  doc["pred_humidity_5m"] = roundf(forecast[1] * 100.0f) / 100.0f;
+
+  String json;
+  serializeJson(doc, json);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", json);
 }
 
 void handleMode() {
@@ -584,6 +713,7 @@ void setup() {
   startWiFi();
   server.on("/",HTTP_GET,[](){server.send_P(200,"text/html",INDEX_HTML);});
   server.on("/api/status",HTTP_GET,sendStatus);
+  server.on("/api/tinyml/benchmark",HTTP_GET,handleTinyMlBenchmark);
   server.on("/api/mode",HTTP_POST,handleMode);
   server.on("/api/fan",HTTP_POST,handleFan);
   server.on("/api/fan-speed",HTTP_POST,handleFanSpeed);

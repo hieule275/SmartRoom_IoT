@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import struct
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -172,6 +173,24 @@ class TestFirmwareContracts(unittest.TestCase):
         for sensitive in ("secrets.h", ".env", "platformio_override.ini"):
             self.assertIn(sensitive, gitignore)
 
+    def test_tinyml_inference_timing_instrumentation_present(self) -> None:
+        for symbol in (
+            "runTinyMlInference",
+            "recordInferenceTiming",
+            "micros()",
+            "tinyml_inference_us",
+            "tinyml_inference_avg_us",
+            "tinyml_inference_min_us",
+            "tinyml_inference_max_us",
+            "tinyml_inference_count",
+            "/api/tinyml/benchmark",
+            "handleTinyMlBenchmark",
+        ):
+            self.assertIn(symbol, self.main_cpp, f"Missing {symbol} in src/main.cpp")
+        gateway_py = (REPO_ROOT / "gateway" / "gateway.py").read_text(encoding="utf-8")
+        self.assertIn('"tinyml_inference_us"', gateway_py)
+        self.assertIn('"tinyml_inference_avg_us"', gateway_py)
+
 
 class TestTinyMLModel(unittest.TestCase):
     """Verify exported C++ TinyML MLP (12 -> 16 -> 8 -> 2) weights and inference math."""
@@ -314,11 +333,25 @@ class _MockYoloUnoServer:
         self.ctrl.temperature = 31.40
         self.ctrl.humidity = 60.50
         self.ctrl.apply_auto_fan()
+        header = (REPO_ROOT / "include" / "model_t04.h").read_text(encoding="utf-8")
+        model_weights = {
+            name: parse_cpp_float_array(header, name)
+            for name in ("XMEAN", "XSCALE", "YMEAN", "YSCALE", "W0", "B0", "W1", "B1", "W2", "B2")
+        }
         ctrl = self.ctrl
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args) -> None:  # silence test logs
                 return
+
+            def _send_json(self, payload: dict) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
             def _send_status(self) -> None:
                 payload = {
@@ -326,6 +359,11 @@ class _MockYoloUnoServer:
                     "humidity": ctrl.humidity if ctrl.sensor_ok else None,
                     "pred_temperature_5m": 31.52 if ctrl.sensor_ok else None,
                     "pred_humidity_5m": 60.88 if ctrl.sensor_ok else None,
+                    "tinyml_inference_us": 24 if ctrl.sensor_ok else None,
+                    "tinyml_inference_avg_us": 23.5,
+                    "tinyml_inference_min_us": 21,
+                    "tinyml_inference_max_us": 28,
+                    "tinyml_inference_count": 4,
                     "fan": ctrl.fan_on,
                     "fan_speed": ctrl.fan_speed,
                     "mode": "auto" if ctrl.auto_mode else "manual",
@@ -338,13 +376,37 @@ class _MockYoloUnoServer:
                     "ota_target_version": None,
                     "ota_error": None,
                 }
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(payload)
+
+            def _send_tinyml_benchmark(self, qs: dict[str, list[str]]) -> None:
+                runs = 100
+                if "runs" in qs:
+                    raw = (qs.get("runs") or [""])[0]
+                    if not raw.isdigit() or len(raw) > 4 or not (1 <= int(raw) <= 1000):
+                        self._send_text(400, "Integer 1..1000 required")
+                        return
+                    runs = int(raw)
+                samples_in = list(model_weights["XMEAN"])
+                timings_us: list[int] = []
+                pred_t, pred_h = 0.0, 0.0
+                for _ in range(runs):
+                    t0 = time.perf_counter_ns()
+                    pred_t, pred_h = tinyml_predict_f32(model_weights, samples_in)
+                    dt_us = max(1, (time.perf_counter_ns() - t0) // 1000)
+                    timings_us.append(int(dt_us))
+                total_us = sum(timings_us)
+                self._send_json({
+                    "runs": runs,
+                    "total_us": total_us,
+                    "avg_us": round(total_us / runs, 2),
+                    "min_us": min(timings_us),
+                    "max_us": max(timings_us),
+                    "model_bytes": 1560,
+                    "mac_ops": 336,
+                    "sample_source": "xmean_nominal",
+                    "pred_temperature_5m": round(pred_t, 2),
+                    "pred_humidity_5m": round(pred_h, 2),
+                })
 
             def _send_text(self, code: int, msg: str) -> None:
                 body = msg.encode("utf-8")
@@ -358,6 +420,8 @@ class _MockYoloUnoServer:
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path == "/api/status":
                     self._send_status()
+                elif parsed.path == "/api/tinyml/benchmark":
+                    self._send_tinyml_benchmark(urllib.parse.parse_qs(parsed.query))
                 else:
                     self._send_text(404, "Not found")
 
@@ -438,6 +502,7 @@ class TestMockDeviceHTTPAPI(unittest.TestCase):
         data = json.loads(body)
         required_keys = {
             "temperature", "humidity", "pred_temperature_5m", "pred_humidity_5m",
+            "tinyml_inference_us", "tinyml_inference_avg_us", "tinyml_inference_count",
             "fan", "fan_speed", "mode", "sensor_ok", "firmware_title",
             "firmware_version", "local_ota_ready", "coreiot_ota_enabled", "ota_state",
         }
@@ -471,6 +536,22 @@ class TestMockDeviceHTTPAPI(unittest.TestCase):
         code, body = self._req("/api/mode?value=auto", method="POST")
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(body)["mode"], "auto")
+
+    def test_tinyml_benchmark_endpoint_contract(self) -> None:
+        code, body = self._req("/api/tinyml/benchmark?runs=25")
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual(data["runs"], 25)
+        self.assertEqual(data["model_bytes"], 1560)
+        self.assertEqual(data["mac_ops"], 336)
+        self.assertGreater(data["avg_us"], 0)
+        self.assertLessEqual(data["min_us"], data["max_us"])
+        self.assertTrue(math.isfinite(data["pred_temperature_5m"]))
+        self.assertTrue(math.isfinite(data["pred_humidity_5m"]))
+
+        for bad in ("0", "1001", "abc", "-5"):
+            err_code, _ = self._req(f"/api/tinyml/benchmark?runs={bad}")
+            self.assertEqual(err_code, 400, f"runs={bad} should return 400")
 
 
 if __name__ == "__main__":

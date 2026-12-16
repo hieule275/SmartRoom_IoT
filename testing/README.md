@@ -23,7 +23,7 @@ What this verifies automatically:
 - **Firmware safety contracts (`src/main.cpp`, `src/coreiot_ota.cpp`, `platformio.ini`):** Single-MQTT-client policy (`DIRECT_COREIOT_ENABLED = false`), verified GPIO pinout (`SDA=11`, `SCL=12`, `FAN=6`, `LCD=0x21`), dual-OTA 8 MB partition layout (`default_8MB.csv`), CoreIOT HTTP OTA states/checksums/NVS anti-loop, and secret-template hygiene.
 - **TinyML model integrity (`include/model_t04.h`):** Exact 390-float (`1,560 B`) parameter count, finite weights, strictly positive scaler arrays, bit-faithful `float32` forward-pass plausibility across cool/nominal/warming/hot trajectories, and `collect_data.py` payload parsing edge cases.
 - **PWM fan control state machine:** `40%` MANUAL anti-stall clamping, 5-step AUTO ramp transitions (`±0.25 °C` hysteresis), zero chattering inside deadbands, and `sensor_ok = false` fail-safe shutoff.
-- **HTTP REST API contract:** `/api/status` JSON schema, `409 Conflict` guard in AUTO mode, `400` input validation, and mode/speed state transitions against an in-process mock YoloUNO server.
+- **HTTP REST API contract:** `/api/status` JSON schema (including `tinyml_inference_us`, `tinyml_inference_avg_us`, `tinyml_inference_count`), `GET /api/tinyml/benchmark?runs=1..1000` on-device latency benchmark contract, `409 Conflict` guard in AUTO mode, `400` input validation, and mode/speed state transitions against an in-process mock YoloUNO server.
 
 ---
 
